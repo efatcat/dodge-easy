@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Уклоняйся — Легкий режим</title>
+<!-- Шрифт Unbounded -->
+<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+  body { margin:0; background:#111; overflow:hidden; font-family:'Unbounded',cursive,sans-serif; color:white; }
+  #ui { 
+    position:absolute; top:14px; left:16px; 
+    font-size:18px; font-weight:500; 
+    background: rgba(0,0,0,0.55); 
+    backdrop-filter: blur(6px);
+    padding: 8px 20px;
+    border-radius: 60px;
+    border-left: 3px solid #0ff;
+    font-family:'Unbounded',monospace;
+    letter-spacing:0.2px;
+    pointer-events: none;
+    z-index: 10;
+    box-shadow: 0 2px 10px rgba(0,0,0,0.3);
+  }
+  #overlay {
+    position:fixed; inset:0;
+    display:none;
+    align-items:center; justify-content:center;
+    background:rgba(0,0,0,0.78);
+    backdrop-filter: blur(6px);
+    color:white;
+    font-family:'Unbounded',sans-serif;
+    z-index:20;
+  }
+  #panel{
+    text-align:center;
+    padding:28px 32px;
+    border:1px solid rgba(255,255,255,0.25);
+    border-radius:24px;
+    background:rgba(20,20,20,0.9);
+    box-shadow: 0 0 30px rgba(0,0,0,0.6);
+    min-width:300px;
+  }
+  #panel h1{ margin:0 0 12px; font-size:40px; font-weight:800; letter-spacing:1px; color:#fff; text-shadow:0 0 8px #f0f, 0 0 2px cyan;}
+  #panel p{ margin:12px 0; opacity:0.9; font-weight:400; font-size:18px; }
+  #panel b { color:#0ff; font-weight:700;}
+  #btn{
+    margin-top:20px;
+    padding:12px 26px;
+    border-radius:40px;
+    border:1px solid rgba(255,255,255,0.3);
+    background:rgba(255,255,255,0.08);
+    color:white;
+    cursor:pointer;
+    font-size:18px;
+    font-weight:600;
+    font-family:'Unbounded',sans-serif;
+    transition: all 0.2s;
+  }
+  #btn:hover{ background:rgba(255,255,255,0.18); transform:scale(0.96); border-color:#0ff; box-shadow:0 0 12px rgba(0,255,255,0.3);}
+  .restart-hint{
+    font-size:12px;
+    margin-top:16px;
+    opacity:0.7;
+  }
+</style>
+</head>
+<body>
+
+<canvas id="game"></canvas>
+
+<div id="ui">
+  ⏱️ Время: <span id="time">0</span> сек &nbsp;|&nbsp;
+  🌊 Волна: <span id="wave">1</span> &nbsp;|&nbsp;
+  ⚠️ Снаряды: <span id="hz">0</span>
+</div>
+
+<div id="overlay">
+  <div id="panel">
+    <h1>ИГРА ОКОНЧЕНА</h1>
+    <p>⏱️ Ты прожил: <b><span id="finalTime">0</span></b> сек</p>
+    <p>🌀 Волна: <b><span id="finalWave">1</span></b></p>
+    <div class="restart-hint">⏎ ENTER / ПРОБЕЛ — рестарт</div>
+    <button id="btn">⟳ Новая игра</button>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+function resize(){
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener("resize", resize);
+
+let keys = {};
+let hazards = [];
+let wave = 1;
+let elapsedMs = 0;
+let lastFrameTs = performance.now();
+let alive = true;
+let waveTimerId = null;
+let pausedByVisibility = false;
+
+// Легкий режим (как было в оригинале, но перевод + стрелки)
+const EASY = {
+  waveEveryMs: 5000,
+  initialHazards: 30,
+  hazardsPerWaveBase: 6,
+  hazardsPerWaveGrowth: 1,
+  hazardSpeedBase: 1.2,
+  hazardSpeedGrowth: 0.05,
+  safeSpawnDist: 260
+};
+
+const player = {
+  x: canvas.width/2,
+  y: canvas.height/2,
+  size: 16,
+  speed: 5
+};
+
+const uiTime = document.getElementById("time");
+const uiWave = document.getElementById("wave");
+const uiHz = document.getElementById("hz");
+
+const overlay = document.getElementById("overlay");
+const finalTime = document.getElementById("finalTime");
+const finalWave = document.getElementById("finalWave");
+document.getElementById("btn").addEventListener("click", restartGame);
+
+// Управление: стрелки + WASD + русские буквы
+document.addEventListener("keydown", e=>{
+  const k = e.key.toLowerCase();
+  keys[k] = true;
+  
+  // Поддержка стрелок (отдельно по key)
+  if(e.key === "ArrowUp") keys["arrowup"] = true;
+  if(e.key === "ArrowDown") keys["arrowdown"] = true;
+  if(e.key === "ArrowLeft") keys["arrowleft"] = true;
+  if(e.key === "ArrowRight") keys["arrowright"] = true;
+
+  // рестарт по Enter/Пробел если игра окончена
+  if(!alive && (e.code === "Enter" || e.code === "Space")){
+    e.preventDefault();
+    restartGame();
+  }
+});
+document.addEventListener("keyup", e=>{
+  const k = e.key.toLowerCase();
+  keys[k] = false;
+  if(e.key === "ArrowUp") keys["arrowup"] = false;
+  if(e.key === "ArrowDown") keys["arrowdown"] = false;
+  if(e.key === "ArrowLeft") keys["arrowleft"] = false;
+  if(e.key === "ArrowRight") keys["arrowright"] = false;
+});
+window.addEventListener("blur", ()=>{ keys = {}; });
+
+// Пауза при скрытии вкладки
+function pauseByVisibility(){
+  if (!alive) return;
+  pausedByVisibility = true;
+  keys = {};
+}
+function resumeByVisibility(){
+  if (!alive) return;
+  pausedByVisibility = false;
+  lastFrameTs = performance.now();
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) pauseByVisibility();
+  else resumeByVisibility();
+});
+window.addEventListener("focus", resumeByVisibility);
+
+function rand(min,max){ return min + Math.random()*(max-min); }
+
+function spawnWave(count){
+  const minGap = player.size * 1.25;
+  const attemptsLimit = 1500;
+
+  for(let i=0;i<count;i++){
+    let placed = false;
+    let tries = 0;
+
+    while(!placed && tries < attemptsLimit){
+      const size = rand(10, 18);
+      let x = Math.random()*canvas.width;
+      let y = Math.random()*canvas.height;
+
+      if(Math.hypot(x-player.x, y-player.y) < EASY.safeSpawnDist){
+        tries++; continue;
+      }
+
+      let ok = true;
+      for(const h of hazards){
+        if(Math.hypot(x-h.x, y-h.y) < (size + h.size + minGap)){
+          ok = false; break;
+        }
+      }
+      if(!ok){ tries++; continue; }
+
+      const angle = Math.random()*Math.PI*2;
+      const speed = EASY.hazardSpeedBase + wave*EASY.hazardSpeedGrowth;
+
+      hazards.push({
+        x, y,
+        dx: Math.cos(angle)*speed,
+        dy: Math.sin(angle)*speed,
+        size
+      });
+
+      placed = true;
+      tries++;
+    }
+  }
+}
+
+function scheduleWaves(){
+  if(waveTimerId) clearInterval(waveTimerId);
+  waveTimerId = setInterval(()=>{
+    if(!alive || pausedByVisibility || document.hidden) return;
+    wave++;
+    uiWave.textContent = wave;
+    const count = EASY.hazardsPerWaveBase + wave * EASY.hazardsPerWaveGrowth;
+    spawnWave(count);
+  }, EASY.waveEveryMs);
+}
+
+function gameOver(){
+  if(!alive) return;
+  alive = false;
+
+  const survived = Math.floor(elapsedMs / 1000);
+  finalTime.textContent = survived;
+  finalWave.textContent = wave;
+  overlay.style.display = "flex";
+  if(waveTimerId) clearInterval(waveTimerId);
+  waveTimerId = null;
+}
+
+function restartGame(){
+  overlay.style.display = "none";
+  alive = true;
+
+  hazards = [];
+  wave = 1;
+  uiWave.textContent = wave;
+
+  elapsedMs = 0;
+  lastFrameTs = performance.now();
+  pausedByVisibility = false;
+
+  player.x = Math.min(Math.max(player.size, canvas.width/2), canvas.width-player.size);
+  player.y = Math.min(Math.max(player.size, canvas.height/2), canvas.height-player.size);
+  
+  spawnWave(EASY.initialHazards);
+  
+  if(waveTimerId) clearInterval(waveTimerId);
+  scheduleWaves();
+}
+
+function update(){
+  if(!alive || pausedByVisibility || document.hidden) return;
+
+  let moveX = 0, moveY = 0;
+  
+  // WASD + русские буквы
+  if(keys["w"] || keys["ц"] || keys["arrowup"]) moveY -= 1;
+  if(keys["s"] || keys["ы"] || keys["arrowdown"]) moveY += 1;
+  if(keys["a"] || keys["ф"] || keys["arrowleft"]) moveX -= 1;
+  if(keys["d"] || keys["в"] || keys["arrowright"]) moveX += 1;
+  
+  // нормализуем диагональ
+  if(moveX !== 0 || moveY !== 0){
+    const len = Math.hypot(moveX, moveY);
+    moveX = moveX/len;
+    moveY = moveY/len;
+    player.x += moveX * player.speed;
+    player.y += moveY * player.speed;
+  }
+
+  // границы
+  player.x = Math.max(player.size, Math.min(canvas.width-player.size, player.x));
+  player.y = Math.max(player.size, Math.min(canvas.height-player.size, player.y));
+
+  // движение шаров + отскоки
+  for(let i=0; i<hazards.length; i++){
+    const h = hazards[i];
+    h.x += h.dx;
+    h.y += h.dy;
+
+    if(h.x < h.size){ h.x = h.size; h.dx *= -1; }
+    if(h.x > canvas.width-h.size){ h.x = canvas.width-h.size; h.dx *= -1; }
+    if(h.y < h.size){ h.y = h.size; h.dy *= -1; }
+    if(h.y > canvas.height-h.size){ h.y = canvas.height-h.size; h.dy *= -1; }
+
+    if(Math.hypot(player.x-h.x, player.y-h.y) < player.size + h.size){
+      gameOver();
+      return;
+    }
+  }
+
+  uiHz.textContent = hazards.length;
+}
+
+function draw(){
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  
+  // Оригинальный стиль: легкий затемняющий шлейф вместо сплошной заливки
+  ctx.fillStyle = "rgba(0,0,0,0.28)";
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+  
+  // ===== ИГРОК (как в оригинале: бело-голубой градиент + сияние) =====
+  let playerGradient = ctx.createRadialGradient(
+    player.x, player.y, 0,
+    player.x, player.y, player.size
+  );
+  playerGradient.addColorStop(0, "#ffffff");
+  playerGradient.addColorStop(1, "#00ffff");
+
+  ctx.shadowBlur = 25;
+  ctx.shadowColor = "#00ffff";
+  ctx.fillStyle = playerGradient;
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, player.size, 0, Math.PI*2);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // ===== ВРАГИ (оригинальный дизайн: красно-оранжевый градиент с темным центром) =====
+  hazards.forEach(h => {
+    let gradient = ctx.createRadialGradient(
+      h.x, h.y, 0,
+      h.x, h.y, h.size
+    );
+    gradient.addColorStop(0, "#ffaaaa");
+    gradient.addColorStop(0.4, "#ff3333");
+    gradient.addColorStop(1, "#660000");
+
+    ctx.shadowBlur = 20;
+    ctx.shadowColor = "#ff0000";
+    ctx.fillStyle = gradient;
+    ctx.beginPath();
+    ctx.arc(h.x, h.y, h.size, 0, Math.PI*2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  });
+}
+
+function loop(now = performance.now()){
+  if (alive && !pausedByVisibility && !document.hidden) {
+    const dt = Math.max(0, Math.min(100, now - lastFrameTs));
+    elapsedMs += dt;
+  }
+  lastFrameTs = now;
+
+  uiTime.textContent = Math.floor(elapsedMs / 1000);
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+window.addEventListener("load", ()=>{
+  restartGame();
+  loop();
+});
+
+window.addEventListener("resize", ()=>{
+  if(alive){
+    player.x = Math.max(player.size, Math.min(canvas.width-player.size, player.x));
+    player.y = Math.max(player.size, Math.min(canvas.height-player.size, player.y));
+  }
+});
+</script>
+</body>
+</html>
